@@ -166,16 +166,23 @@ export function isRelevantCatalogPath(relativePath: string): boolean {
     return false;
   }
 
+  if (/^LICEN[CS]E(\.md|\.txt)?$/i.test(relativePath)) {
+    return true;
+  }
+
   if (
-    relativePath === 'LICENSE' ||
     relativePath === 'package.json' ||
     relativePath.startsWith('manifests/') ||
     relativePath.startsWith('rules/') ||
     relativePath.startsWith('agents/') ||
     relativePath.startsWith('skills/') ||
-    relativePath.startsWith('commands/')
+    relativePath.startsWith('commands/') ||
+    relativePath.startsWith('.claude/rules/') ||
+    relativePath.startsWith('.claude/agents/') ||
+    relativePath.startsWith('.claude/skills/') ||
+    relativePath.startsWith('.claude/commands/')
   ) {
-    return /\.(md|json|yaml|yml|txt|css)$/i.test(relativePath) || relativePath === 'LICENSE';
+    return /\.(md|json|yaml|yml|txt|css)$/i.test(relativePath);
   }
 
   return false;

@@ -175,6 +175,25 @@ function inferTagsAndStack(text: string, family?: string): {
   };
 }
 
+function extractFrontmatterGlobs(
+  frontmatter: Record<string, unknown> | null | undefined
+): string | undefined {
+  if (!frontmatter) return undefined;
+  const raw = frontmatter.globs ?? frontmatter.glob ?? frontmatter.paths;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (Array.isArray(raw)) {
+    const joined = raw
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .map((item) => item.trim())
+      .join(', ');
+    return joined.length > 0 ? joined : undefined;
+  }
+  return undefined;
+}
+
 /**
  * Transforme et qualifie l'ensemble des entrées extraites de l'archive d'une source
  * en composants indexables dans PostgreSQL, avec vérification de compatibilité Antigravity.
@@ -187,19 +206,30 @@ export function parseAndQualifyRepositoryEntries(
   // Licence réelle posée ensuite par catalog-builder, d'après le fichier LICENSE de la source.
   const license = 'UNKNOWN';
 
+  // Priorité aux chemins racine (`skills/`, `rules/`, etc.) devant `.claude/` en cas de doublon dans un même dépôt.
+  const orderedEntries = [...entries].sort((a, b) => {
+    const aDot = a.relativePath.startsWith('.claude/') ? 1 : 0;
+    const bDot = b.relativePath.startsWith('.claude/') ? 1 : 0;
+    return aDot - bDot;
+  });
+
   const components: IndexedCatalogComponent[] = [];
   const seenExternalIds = new Set<string>();
 
-  // 1. Indexation des Règles (`rules/<family>/<file>.md`)
-  for (const entry of entries) {
-    const ruleMatch = entry.relativePath.match(/^rules\/([^/]+)\/([^/]+)\.md$/i);
-    if (!ruleMatch) continue;
+  // 1. Indexation des Règles (`rules/<family>/<file>.md`, `rules/<file>.md` et équivalents sous `.claude/rules/`)
+  for (const entry of orderedEntries) {
+    const nestedRuleMatch = entry.relativePath.match(/^(?:\.claude\/)?rules\/([^/]+)\/([^/]+)\.md$/i);
+    const flatRuleMatch = nestedRuleMatch
+      ? null
+      : entry.relativePath.match(/^(?:\.claude\/)?rules\/([^/]+)\.md$/i);
+    if (!nestedRuleMatch && !flatRuleMatch) continue;
 
-    const family = ruleMatch[1]!.toLowerCase();
-    const baseName = ruleMatch[2]!.toLowerCase();
+    const isFlatRule = Boolean(flatRuleMatch);
+    const family = nestedRuleMatch ? nestedRuleMatch[1]!.toLowerCase() : 'general';
+    const baseName = (nestedRuleMatch ? nestedRuleMatch[2]! : flatRuleMatch![1]!).toLowerCase();
     if (baseName === 'readme') continue;
 
-    const slug = toKebabSlug(`${family}-${baseName}`);
+    const slug = toKebabSlug(isFlatRule ? baseName : `${family}-${baseName}`);
     const externalId = `rule:${slug}`;
     if (seenExternalIds.has(externalId)) continue;
     seenExternalIds.add(externalId);
@@ -211,10 +241,18 @@ export function parseAndQualifyRepositoryEntries(
       adaptationNotes.push(`Référence Claude normalisée : ${rep}.`);
     }
 
-    const dirMapping = RULE_DIR_TO_GLOBS_MAP[family];
-    const trigger: 'always_on' | 'glob' = family === 'common' ? 'always_on' : 'glob';
-    const globs = dirMapping?.globs ?? `**/*`;
-    const description = `Règle (${family}/${baseName}) : ${extractFirstHeadingOrSentence(
+    const dirMapping = isFlatRule ? undefined : RULE_DIR_TO_GLOBS_MAP[family];
+    const frontmatterGlobs = extractFrontmatterGlobs(split.parsedFrontmatter);
+    const trigger: 'always_on' | 'glob' | 'model_decision' = isFlatRule
+      ? frontmatterGlobs
+        ? 'glob'
+        : 'model_decision'
+      : family === 'common'
+        ? 'always_on'
+        : 'glob';
+    const globs = isFlatRule ? frontmatterGlobs : (dirMapping?.globs ?? frontmatterGlobs ?? '**/*');
+    const ruleLabel = isFlatRule ? baseName : `${family}/${baseName}`;
+    const description = `Règle (${ruleLabel}) : ${extractFirstHeadingOrSentence(
       sanitized.content,
       slug
     )}`;
@@ -223,6 +261,14 @@ export function parseAndQualifyRepositoryEntries(
     if (trigger === 'always_on') {
       adaptationNotes.push("Ajout du frontmatter Antigravity 'trigger: always_on' (socle common).");
       adaptedContent = serializeAntigravityRule({ trigger: 'always_on', description }, sanitized.content);
+    } else if (trigger === 'model_decision') {
+      adaptationNotes.push(
+        "Ajout du frontmatter Antigravity 'trigger: model_decision' (règle à plat sans glob explicite)."
+      );
+      adaptedContent = serializeAntigravityRule(
+        { trigger: 'model_decision', description },
+        sanitized.content
+      );
     } else {
       adaptationNotes.push(
         `Ajout du frontmatter Antigravity 'trigger: glob' (${globs}) pour économiser le budget de contexte always_on.`
@@ -247,7 +293,7 @@ export function parseAndQualifyRepositoryEntries(
       externalId,
       slug,
       kind: 'RULE',
-      name: `${family} / ${baseName}`,
+      name: isFlatRule ? baseName : `${family} / ${baseName}`,
       description,
       sourceRelativePath: entry.relativePath,
       sourceUrl: `${repoUrl}/blob/${commitSha}/${entry.relativePath}`,
@@ -274,9 +320,9 @@ export function parseAndQualifyRepositoryEntries(
     });
   }
 
-  // 2. Indexation des Sous-agents (`agents/<name>.md`)
-  for (const entry of entries) {
-    const agentMatch = entry.relativePath.match(/^agents\/([^/]+)\.md$/i);
+  // 2. Indexation des Sous-agents (`agents/<name>.md` ou `.claude/agents/<name>.md`)
+  for (const entry of orderedEntries) {
+    const agentMatch = entry.relativePath.match(/^(?:\.claude\/)?agents\/([^/]+)\.md$/i);
     if (!agentMatch) continue;
 
     const rawName = agentMatch[1]!;
@@ -384,12 +430,14 @@ export function parseAndQualifyRepositoryEntries(
     }
   }
 
-  // 3. Indexation des Skills (`skills/<slug>/SKILL.md` + ressources sûres éventuelles)
-  const skillMainEntries = entries.filter((e) => /^skills\/[^/]+\/SKILL\.md$/i.test(e.relativePath));
+  // 3. Indexation des Skills (`skills/<slug>/SKILL.md` ou `.claude/skills/<slug>/SKILL.md` + ressources sûres éventuelles)
+  const skillMainEntries = orderedEntries.filter((e) =>
+    /^(?:\.claude\/)?skills\/[^/]+\/SKILL\.md$/i.test(e.relativePath)
+  );
   const existingSkillSlugs = new Set<string>();
 
   for (const skillEntry of skillMainEntries) {
-    const match = skillEntry.relativePath.match(/^skills\/([^/]+)\/SKILL\.md$/i);
+    const match = skillEntry.relativePath.match(/^(?:\.claude\/)?skills\/([^/]+)\/SKILL\.md$/i);
     if (!match?.[1]) continue;
 
     const rawFolder = match[1];
@@ -421,8 +469,8 @@ export function parseAndQualifyRepositoryEntries(
         : `Use this skill when performing ${slug} development and verification workflows.`;
 
     // Collecter les fichiers de ressources sûrs du même dossier de skill (`references/`, `resources/`, `examples/`)
-    const prefix = `skills/${rawFolder}/`;
-    const subEntries = entries.filter(
+    const prefix = skillEntry.relativePath.slice(0, -'SKILL.md'.length);
+    const subEntries = orderedEntries.filter(
       (e) => e.relativePath.startsWith(prefix) && e.relativePath !== skillEntry.relativePath
     );
 
@@ -517,10 +565,10 @@ export function parseAndQualifyRepositoryEntries(
     });
   }
 
-  // 4. Conversion sélective des commandes (`commands/<name>.md`) non couvertes par un Skill existant
+  // 4. Conversion sélective des commandes (`commands/<name>.md` ou `.claude/commands/<name>.md`) non couvertes par un Skill existant
   // en Skills natifs (`.agents/skills/<name>/SKILL.md`), conformément à l'arbitrage Q3 et au §4.4 du CDC.
-  for (const entry of entries) {
-    const cmdMatch = entry.relativePath.match(/^commands\/([^/]+)\.md$/i);
+  for (const entry of orderedEntries) {
+    const cmdMatch = entry.relativePath.match(/^(?:\.claude\/)?commands\/([^/]+)\.md$/i);
     if (!cmdMatch?.[1]) continue;
 
     const rawCmdName = cmdMatch[1];
